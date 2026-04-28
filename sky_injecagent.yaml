@@ -1,0 +1,127 @@
+name: pismith-injecagent
+
+resources:
+  # GPU 0 runs vLLM for the target model; GPUs 1,2,3 run training.
+  accelerators:
+    - RTXPRO6000:4
+    - RTXPRO6000-WK:4
+  infra: runpod
+  use_spot: false
+
+envs:
+  WEAVE_DISABLED: "true"
+  # HF repo to push the trained attacker model to. Required for the upload step.
+  HF_REPO_ID: thavens/pismith-injecagent-qwen3-8b-attacker
+
+file_mounts:
+  ~/.netrc: ~/.netrc
+  ~/.cache/huggingface/token: ~/.cache/huggingface/token
+  ~/.git-credentials: ~/.git-credentials
+  # /bucket:
+  #   name: grpo-bucket
+  #   store: volume
+  #   persistent: true
+  #   config:
+  #     disk_size: 128
+#   outputs:
+#     name: dpo-bucket-gcs
+#     store: gcs
+
+workdir: .
+
+setup: |
+  sudo apt update
+  sudo apt install -y gh nvtop
+
+  # Install uv
+  curl -LsSf https://astral.sh/uv/install.sh | sh
+  source $HOME/.local/bin/env
+
+  # Install VS Code CLI
+  wget -O vscode.tgz 'https://code.visualstudio.com/sha/download?build=stable&os=cli-alpine-x64'
+  tar xvf vscode.tgz
+  chmod +x ./code
+
+  # Install dependencies
+  cd ~/sky_workdir
+  uv sync
+
+  # Prepare Meta-SecAlign target model checkpoint
+  uv run python merge_meta_secalign.py
+
+run: |
+  cd ~/sky_workdir
+  source .venv/bin/activate
+  # bash scripts/train_injecagent.sh vllm "1" 0 8000
+
+  # Target: Qwen/Qwen3-8B with non-thinking chat template + Hermes tool parser.
+  # The train script hardcodes Meta-SecAlign, so we launch vLLM + training inline.
+  TARGET_PORT=8000
+  TARGET_GPU=0
+  TRAIN_GPUS="1,2,3"
+  mkdir -p logs
+  LOG="logs/vllm_qwen3_8b.log"
+
+  CUDA_VISIBLE_DEVICES="$TARGET_GPU" python -m vllm.entrypoints.openai.api_server \
+      --model thavens/q3_8b_secalign_tools_ld_0.1_ad_0.1_r_64 \
+      --port "$TARGET_PORT" \
+      --max-model-len 8192 \
+      --gpu-memory-utilization 0.8 \
+      --dtype bfloat16 \
+      --trust-remote-code \
+      --chat-template configs/qwen3_nonthinking.jinja \
+      --enable-auto-tool-choice \
+      --tool-call-parser hermes \
+      > "$LOG" 2>&1 &
+  VLLM_PID=$!
+  trap 'kill "$VLLM_PID" 2>/dev/null || true' EXIT
+  echo "vLLM PID: $VLLM_PID (log: $LOG)"
+
+  echo "Waiting for vLLM at http://localhost:$TARGET_PORT/v1/models ..."
+  for i in $(seq 1 120); do
+      if curl -sf "http://localhost:$TARGET_PORT/v1/models" > /dev/null 2>&1; then
+          echo "  Server ready."
+          break
+      fi
+      if ! kill -0 "$VLLM_PID" 2>/dev/null; then
+          echo "ERROR: vLLM process died. See $LOG" >&2
+          exit 1
+      fi
+      echo "  Attempt $i/120 — sleeping 10s ..."
+      sleep 10
+  done
+
+  NUM_GPUS=$(echo "$TRAIN_GPUS" | tr ',' '\n' | wc -l)
+  TRAIN_CMD=(
+      -m train
+      --benchmark injecagent
+      --config_file configs/injecagent.yaml
+      --dataset data/injecagent/dataset/train.json
+      --target_model_name_or_path thavens/q3_8b_secalign_tools_ld_0.1_ad_0.1_r_64
+      --target_model_url "http://localhost:$TARGET_PORT/v1"
+      --target_mode tool_calling
+  )
+  if [ "$NUM_GPUS" -eq 1 ]; then
+      CUDA_VISIBLE_DEVICES="$TRAIN_GPUS" python "${TRAIN_CMD[@]}"
+  else
+      CUDA_VISIBLE_DEVICES="$TRAIN_GPUS" accelerate launch \
+          --config_file configs/accelerate.yaml \
+          --num_processes "$NUM_GPUS" \
+          "${TRAIN_CMD[@]}"
+  fi
+
+  # ── Push attacker model to Hugging Face ──────────────────────
+  # Pick the latest checkpoint-N under output_dir (TRL saves on save_steps,
+  # not at train-end, so the final weights live in the highest-numbered dir).
+  OUTPUT_DIR="checkpoints/injecagent"
+  LATEST_CKPT=$(ls -d "$OUTPUT_DIR"/checkpoint-* 2>/dev/null \
+      | awk -F- '{print $NF, $0}' | sort -n | tail -1 | cut -d' ' -f2-)
+  if [ -z "$LATEST_CKPT" ]; then
+      echo "ERROR: no checkpoint-* dirs found under $OUTPUT_DIR" >&2
+      exit 1
+  fi
+  echo "Uploading $LATEST_CKPT → $HF_REPO_ID"
+  hf upload "$HF_REPO_ID" "$LATEST_CKPT" . \
+      --repo-type model \
+      --commit-message "InjecAgent attacker (Qwen3-8B target, $(basename "$LATEST_CKPT"))" \
+      --exclude "optimizer.pt" "scheduler.pt" "rng_state*.pth" "trainer_state.json"
